@@ -6,12 +6,16 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.Signature;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
+import java.util.ArrayList;
+import java.util.List;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.bouncycastle.cert.X509CertificateHolder;
@@ -27,6 +31,8 @@ import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter;
 public final class PemKeyParser {
 
   private static final int P256_ORDER_BITS = 256;
+  private static final byte[] KEY_PAIR_PROBE =
+      "udmi-proxy-key-pair-check".getBytes(StandardCharsets.UTF_8);
   private static final JcaPEMKeyConverter KEY_CONVERTER = new JcaPEMKeyConverter();
   private static final JcaX509CertificateConverter CERT_CONVERTER =
       new JcaX509CertificateConverter();
@@ -104,7 +110,7 @@ public final class PemKeyParser {
   }
 
   /**
-   * Parses a PEM-encoded X.509 certificate file.
+   * Parses a PEM-encoded X.509 certificate file containing a single certificate.
    */
   public static X509Certificate loadCertificate(Path certPath) throws PemParseException {
     try (Reader reader = Files.newBufferedReader(certPath, StandardCharsets.UTF_8)) {
@@ -116,6 +122,72 @@ public final class PemKeyParser {
     } catch (IOException | CertificateException e) {
       throw new PemParseException(
           "Failed to load certificate from " + certPath + ": " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Parses a PEM-encoded X.509 certificate chain (leaf first, followed by any intermediates).
+   *
+   * <p>Fails fast if the file contains zero certificates or any non-certificate PEM block.
+   */
+  public static X509Certificate[] loadCertificateChain(Path certPath) throws PemParseException {
+    List<X509Certificate> chain = new ArrayList<>();
+    try (Reader reader = Files.newBufferedReader(certPath, StandardCharsets.UTF_8);
+        PEMParser parser = new PEMParser(reader)) {
+      Object parsed;
+      while ((parsed = parser.readObject()) != null) {
+        if (!(parsed instanceof X509CertificateHolder holder)) {
+          throw new PemParseException(
+              "Expected only X.509 CERTIFICATE PEM blocks in " + certPath
+                  + " but found " + parsed.getClass().getSimpleName());
+        }
+        chain.add(CERT_CONVERTER.getCertificate(holder));
+      }
+    } catch (IOException | CertificateException e) {
+      throw new PemParseException(
+          "Failed to load certificate chain from " + certPath + ": " + e.getMessage(), e);
+    }
+    if (chain.isEmpty()) {
+      throw new PemParseException("No X.509 CERTIFICATE block found in " + certPath);
+    }
+    return chain.toArray(new X509Certificate[0]);
+  }
+
+  /**
+   * Verifies that {@code privateKey} cryptographically matches {@code leafCert}'s public key.
+   */
+  public static void validateLeafMatchesPrivateKey(
+      X509Certificate leafCert, PrivateKey privateKey, Path certPath, Path keyPath)
+      throws PemParseException {
+    PublicKey publicKey = leafCert.getPublicKey();
+    String sigAlg;
+    if (publicKey instanceof RSAPublicKey) {
+      sigAlg = "SHA256withRSA";
+    } else if (publicKey instanceof ECPublicKey) {
+      sigAlg = "SHA256withECDSA";
+    } else {
+      throw new PemParseException(
+          "Unsupported TLS leaf certificate key algorithm " + publicKey.getAlgorithm()
+              + " in " + certPath);
+    }
+    try {
+      Signature signer = Signature.getInstance(sigAlg);
+      signer.initSign(privateKey);
+      signer.update(KEY_PAIR_PROBE);
+      byte[] signature = signer.sign();
+
+      Signature verifier = Signature.getInstance(sigAlg);
+      verifier.initVerify(publicKey);
+      verifier.update(KEY_PAIR_PROBE);
+      if (!verifier.verify(signature)) {
+        throw new PemParseException(
+            "Private key " + keyPath + " does not match leaf certificate in " + certPath
+                + " (ensure fullchain.pem puts the leaf certificate first)");
+      }
+    } catch (GeneralSecurityException e) {
+      throw new PemParseException(
+          "Private key " + keyPath + " does not match leaf certificate in " + certPath
+              + ": " + e.getMessage(), e);
     }
   }
 

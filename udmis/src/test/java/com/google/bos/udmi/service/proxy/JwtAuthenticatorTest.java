@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.Signature;
 import java.security.cert.X509Certificate;
 import java.security.spec.ECGenParameterSpec;
@@ -26,6 +27,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.cert.X509v3CertificateBuilder;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
@@ -190,15 +193,28 @@ class JwtAuthenticatorTest {
 
   static X509Certificate selfSignCert(KeyPair kp, String sigAlg, String dn) throws Exception {
     Instant now = Instant.now();
-    X500Name name = new X500Name(dn);
+    return signCert(dn, kp.getPublic(), dn, kp.getPrivate(), sigAlg,
+        now.minusSeconds(60), now.plusSeconds(86400), false);
+  }
+
+  static X509Certificate signCert(
+      String subjectDn,
+      PublicKey subjectKey,
+      String issuerDn,
+      PrivateKey issuerKey,
+      String sigAlg,
+      Instant notBefore,
+      Instant notAfter,
+      boolean isCa) throws Exception {
     X509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
-        name,
+        new X500Name(issuerDn),
         BigInteger.valueOf(System.nanoTime()),
-        Date.from(now.minusSeconds(60)),
-        Date.from(now.plusSeconds(86400)),
-        name,
-        kp.getPublic());
-    ContentSigner signer = new JcaContentSignerBuilder(sigAlg).build(kp.getPrivate());
+        Date.from(notBefore),
+        Date.from(notAfter),
+        new X500Name(subjectDn),
+        subjectKey);
+    builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(isCa));
+    ContentSigner signer = new JcaContentSignerBuilder(sigAlg).build(issuerKey);
     return new JcaX509CertificateConverter().getCertificate(builder.build(signer));
   }
 

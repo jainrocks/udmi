@@ -19,11 +19,13 @@ import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.PrivateKey;
+import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -46,6 +48,9 @@ public final class MqttJwtProxy implements AutoCloseable {
   private static final int PRE_AUTH_CONNECT_TIMEOUT_SECONDS = 10;
   private static final int AUTH_QUEUE_CAPACITY = 256;
   private static final long POLL_INTERVAL_MS = 500L;
+  private static final Duration CERT_EXPIRY_WARN_WINDOW = Duration.ofDays(14);
+  private static final int SAN_DNS_NAME = 2;
+  private static final int SAN_IP_ADDRESS = 7;
   private static final String[] TLS_PROTOCOLS = {"TLSv1.2", "TLSv1.3"};
   private static final Logger LOG = LoggerFactory.getLogger(MqttJwtProxy.class);
 
@@ -239,12 +244,58 @@ public final class MqttJwtProxy implements AutoCloseable {
   }
 
   private SslContext buildServerSslContext() throws PemParseException, SSLException {
-    X509Certificate serverCert = PemKeyParser.loadCertificate(config.tlsCertPath());
+    X509Certificate[] certChain = PemKeyParser.loadCertificateChain(config.tlsCertPath());
     PrivateKey serverKey = PemKeyParser.loadPrivateKey(config.tlsKeyPath());
-    return SslContextBuilder.forServer(serverKey, serverCert)
+    X509Certificate leaf = certChain[0];
+    PemKeyParser.validateLeafMatchesPrivateKey(
+        leaf, serverKey, config.tlsCertPath(), config.tlsKeyPath());
+
+    Instant now = clock.instant();
+    Instant notBefore = leaf.getNotBefore().toInstant();
+    Instant notAfter = leaf.getNotAfter().toInstant();
+    if (now.isBefore(notBefore)) {
+      throw new PemParseException(
+          "TLS leaf certificate " + config.tlsCertPath() + " is not valid until " + notBefore);
+    }
+    if (!notAfter.isAfter(now)) {
+      throw new PemParseException(
+          "TLS leaf certificate " + config.tlsCertPath() + " expired at " + notAfter);
+    }
+    Duration remaining = Duration.between(now, notAfter);
+    if (remaining.compareTo(CERT_EXPIRY_WARN_WINDOW) < 0) {
+      LOG.warn("TLS leaf certificate {} expires soon (in {}d, notAfter={})",
+          config.tlsCertPath(), remaining.toDays(), notAfter);
+    }
+    LOG.info("Loaded frontend TLS certificate chain ({} cert(s), subject={}, notAfter={}, SANs={})",
+        certChain.length, leaf.getSubjectX500Principal().getName(), notAfter, formatSans(leaf));
+
+    return SslContextBuilder.forServer(serverKey, certChain)
         .protocols(TLS_PROTOCOLS)
         .clientAuth(ClientAuth.NONE)
         .build();
+  }
+
+  private static List<String> formatSans(X509Certificate cert) {
+    List<String> sans = new ArrayList<>();
+    try {
+      Collection<List<?>> altNames = cert.getSubjectAlternativeNames();
+      if (altNames == null) {
+        return sans;
+      }
+      for (List<?> entry : altNames) {
+        if (entry.size() < 2 || !(entry.get(0) instanceof Integer type)) {
+          continue;
+        }
+        if (type == SAN_DNS_NAME) {
+          sans.add("DNS:" + entry.get(1));
+        } else if (type == SAN_IP_ADDRESS) {
+          sans.add("IP:" + entry.get(1));
+        }
+      }
+    } catch (CertificateParsingException e) {
+      LOG.debug("Unable to parse SANs from leaf certificate: {}", e.getMessage());
+    }
+    return sans;
   }
 
   private SslContext buildBackendSslContext() throws PemParseException, SSLException {

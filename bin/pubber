@@ -148,6 +148,7 @@ elif [[ $iot_provider == gbos ]]; then
     broker_hostname=mqtt.bos.goog
 elif [[ $iot_provider == jwt ]]; then
     if [[ -f ${site_model:-}/reflector/ca.crt \
+          && -z "${UDMI_PUBLIC_CA:-}" \
           && "$broker_hostname" != *.bos.goog \
           && "$broker_hostname" != *.googleapis.com \
           && "$broker_hostname" != *.clearblade.com \

@@ -190,6 +190,29 @@ bridgehead/bin/setup_device AHU-1
 ```
 This preserves existing hardware `*_public.pem`/`*_cert.pem` files without requiring a local private key or client certificate (auto-generating keys from `cloud.auth_type` only if no keys exist), registers the device in `etcd` and Mosquitto `dynsec` via `registrar`, writes a JWT `site_model/out/devices/<DEVICE_ID>/endpoint.json`, and prints the CA cert (`reflector/ca.crt`), client ID, and JWT audience.
 
+#### Optional: Bring-Your-Own Publicly Trusted TLS Certificate (Eliminates `ca.crt` / `cacerts` Imports)
+
+By default, Bridgehead serves port `8883` using its persistent private CA (`reflector/ca.crt`), which works offline with zero DNS setup. Devices like Mango in GBOS mode rely on Java's default `cacerts` truststore and require a one-time `keytool` import of `reflector/ca.crt` unless Bridgehead presents a publicly trusted certificate.
+
+To serve a publicly trusted certificate chain (e.g., Let's Encrypt or Google Trust Services via **ACME DNS-01**) on host port `8883` while keeping internal Mosquitto mTLS on the private CA:
+
+1. Point a DNS `A` record for a hostname you control (e.g., `bridgehead-lab1.example.com`) at Bridgehead's LAN IP (`HOST_IP`).
+2. Issue a per-host certificate via ACME DNS-01 (no inbound internet ports needed on Bridgehead) with a renewal hook that restarts `proxy`:
+   ```bash
+   certbot certonly --dns-<provider> -d bridgehead-lab1.example.com \
+     --deploy-hook "docker restart proxy"
+   ```
+3. Set all four BYO TLS variables in `bridgehead/.env` (or environment) before running `bin/start_bridgehead` (mount the directory so Let's Encrypt symlinks resolve across renewals):
+   ```dotenv
+   PROXY_HOSTNAME=bridgehead-lab1.example.com
+   PROXY_TLS_DIR=/etc/letsencrypt
+   PROXY_TLS_CERT_FILE=live/bridgehead-lab1.example.com/fullchain.pem
+   PROXY_TLS_KEY_FILE=live/bridgehead-lab1.example.com/privkey.pem
+   ```
+4. Run `bin/start_bridgehead` and `bridgehead/bin/setup_device <DEVICE_ID>`. `endpoint.json` will use `PROXY_HOSTNAME` and omit `"transport": "ssl"` so Java/commercial clients verify against their default public truststore (`cacerts`). When running `bin/pubber` against a BYO public-cert Bridgehead, set `UDMI_PUBLIC_CA=1` so `pubber` uses Java's default `cacerts` instead of `reflector/ca.crt`.
+
+*Note: Never commit or bundle shared public private keys in the repository or container images. If any of the four `PROXY_*` BYO variables is set partially, or if the leaf cert is expired/SAN-mismatched/key-mismatched, `bin/start_bridgehead` and `proxy` fail fast without falling back to the private CA.*
+
 #### Optional: Fast Warm Reset Between Runs (`bridgehead/bin/reset`)
 
 To clear `etcd` device state/registrations, retained MQTT `/config` messages, discovery `extras/`, and generated `site_model/out/` outputs without restarting containers (preserving all device/reflector keys, certificates, `metadata.json`, and `bridgehead/.env`):
