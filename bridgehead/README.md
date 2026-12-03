@@ -1,7 +1,8 @@
 # Core UDMI Services Environment Set Up
 
 This guide provides instructions for deploying the core UDMI services bundle. This bundle includes:
-- Mosquitto broker
+- MQTT JWT ingress proxy (`proxy`, host port `8883`: 1-way Server TLS + RS256/ES256 JWT, backed by `etcd` and Mosquitto `dynsec`)
+- Mosquitto broker (`mosquitto`, internal `udminet` port `8883`: `dynsec` ACL enforcement)
 - etcd server 
 - udmis service 
 - validator service (includes registrar tool)
@@ -45,7 +46,7 @@ The repository provides the `bin/start_bridgehead` helper script to automate pre
 
 #### What `bin/start_bridgehead` Automates:
 - Creates required host data directories under `bridgehead/var/`.
-- Verifies site model availability and auto-generates missing X.509 reflector certificates (`rsa_private.crt`, `ca.crt`).
+- Verifies site model availability and initializes missing X.509 reflector certificates (`ca.crt`, `rsa_private.crt`). Once initialized, `reflector/ca.crt` is preserved across Mosquitto container restarts, warm/cold resets, and `HOST_IP` changes (only re-signing `rsa_private.crt` under the existing CA when SANs change) so hardware DUTs only need to import `ca.crt` once.
 - Generates a default `.env` configuration file with host IP detection and random tokens if `.env` does not already exist.
 - Pulls missing base images (or validates/pulls the pinned `--version <tag>` images from `ghcr.io/faucetsdn/udmi/`), builds container images (including packaging `bridgeheadManager.war` inside the `udmis` image), launches all services via `docker compose`, and waits until the `udmis` service is initialized and ready.
 
@@ -83,6 +84,7 @@ If you prefer to configure `.env` or build and run containers manually:
 6. **Confirm all containers are running:** Run `docker ps` in the terminal, you should see the following containers in any order:
    - validator
    - udmis
+   - proxy
    - mosquitto
    - etcd
    - grafana
@@ -117,7 +119,7 @@ Pubber requires access to the site model. There are 2 ways to get pubber setup w
 
 Start pubber container: `docker run -d --rm --name pubber -v $(realpath udmi_site_model):/root/site_model ghcr.io/faucetsdn/udmi/pubber:latest /bin/bash -c "tail -f /dev/null"`
 
-Run pubber: `docker exec pubber bin/pubber site_model/ //mqtt/<YOUR_HOST_IP> AHU-22 123456`
+Run pubber: `docker exec pubber bin/pubber site_model/ //jwt/<PROJECT_ID>@<YOUR_HOST_IP> AHU-22 123456`
 
 Pubber is running successfully if there are no obvious error messages or retries. An **unsuccessful** run will retry multiple times, will see messages like `Attempt #10 failed`. 
 
@@ -136,7 +138,7 @@ docker exec validator /bin/bash -c "bin/registrar site_model/ //mqtt/mosquitto -
 
 docker run -d --rm --name pubber -v $(realpath udmi_site_model):/root/site_model ghcr.io/faucetsdn/udmi/pubber:latest /bin/bash -c "tail -f /dev/null"
 
-docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //mqtt/<YOUR_HOST_IP> GAT-123 852649" 
+docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //jwt/<PROJECT_ID>@<YOUR_HOST_IP> GAT-123 852649" 
 
 docker exec validator /root/discovery.sh GAT-123
 
@@ -180,11 +182,36 @@ bridgehead/bin/sequencer GAT-123 system_last_update
 
 #### Optional: Onboarding / Refreshing a Device (`bridgehead/bin/setup_device`)
 
-If onboarding an unconfigured physical device (or refreshing device registration after editing `metadata.json` while Bridgehead is running), run:
+If onboarding a physical device (or refreshing device registration after editing `metadata.json` while Bridgehead is running), run:
 ```bash
+# 1-way Server TLS + RS256/ES256 JWT via proxy (port 8883)
+# Works for both hardware-only public-key DUTs and generated-key devices:
 bridgehead/bin/setup_device AHU-1
 ```
-This generates any missing keypair (from `cloud.auth_type` in `metadata.json` when no keys exist) and CA-signed client certificate, registers the device via `registrar` in `etcd` and Mosquitto, writes `site_model/out/devices/<DEVICE_ID>/endpoint.json`, and prints the 4 host files (`endpoint.json`, `reflector/ca.crt`, `*_private.crt`, `*_private.pem`) to copy onto the device.
+This preserves existing hardware `*_public.pem`/`*_cert.pem` files without requiring a local private key or client certificate (auto-generating keys from `cloud.auth_type` only if no keys exist), registers the device in `etcd` and Mosquitto `dynsec` via `registrar`, writes a JWT `site_model/out/devices/<DEVICE_ID>/endpoint.json`, and prints the CA cert (`reflector/ca.crt`), client ID, and JWT audience.
+
+#### Optional: Bring-Your-Own Publicly Trusted TLS Certificate (Eliminates `ca.crt` / `cacerts` Imports)
+
+By default, Bridgehead serves port `8883` using its persistent private CA (`reflector/ca.crt`), which works offline with zero DNS setup. Devices like Mango in GBOS mode rely on Java's default `cacerts` truststore and require a one-time `keytool` import of `reflector/ca.crt` unless Bridgehead presents a publicly trusted certificate.
+
+To serve a publicly trusted certificate chain (e.g., Let's Encrypt or Google Trust Services via **ACME DNS-01**) on host port `8883` while keeping internal Mosquitto mTLS on the private CA:
+
+1. Point a DNS `A` record for a hostname you control (e.g., `bridgehead-lab1.example.com`) at Bridgehead's LAN IP (`HOST_IP`).
+2. Issue a per-host certificate via ACME DNS-01 (no inbound internet ports needed on Bridgehead) with a renewal hook that restarts `proxy`:
+   ```bash
+   certbot certonly --dns-<provider> -d bridgehead-lab1.example.com \
+     --deploy-hook "docker restart proxy"
+   ```
+3. Set all four BYO TLS variables in `bridgehead/.env` (or environment) before running `bin/start_bridgehead` (mount the directory so Let's Encrypt symlinks resolve across renewals):
+   ```dotenv
+   PROXY_HOSTNAME=bridgehead-lab1.example.com
+   PROXY_TLS_DIR=/etc/letsencrypt
+   PROXY_TLS_CERT_FILE=live/bridgehead-lab1.example.com/fullchain.pem
+   PROXY_TLS_KEY_FILE=live/bridgehead-lab1.example.com/privkey.pem
+   ```
+4. Run `bin/start_bridgehead` and `bridgehead/bin/setup_device <DEVICE_ID>`. `endpoint.json` will use `PROXY_HOSTNAME` and omit `"transport": "ssl"` so Java/commercial clients verify against their default public truststore (`cacerts`). When running `bin/pubber` against a BYO public-cert Bridgehead, set `UDMI_PUBLIC_CA=1` so `pubber` uses Java's default `cacerts` instead of `reflector/ca.crt`.
+
+*Note: Never commit or bundle shared public private keys in the repository or container images. If any of the four `PROXY_*` BYO variables is set partially, or if the leaf cert is expired/SAN-mismatched/key-mismatched, `bin/start_bridgehead` and `proxy` fail fast without falling back to the private CA.*
 
 #### Optional: Fast Warm Reset Between Runs (`bridgehead/bin/reset`)
 
